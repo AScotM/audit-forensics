@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"crypto/sha256"
 	"encoding/csv"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -18,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 type Record struct {
@@ -41,6 +43,7 @@ type Event struct {
 	Paths       []string  `json:"paths,omitempty"`
 	Users       []string  `json:"users,omitempty"`
 	Severity    string    `json:"severity"`
+	RiskScore   int       `json:"risk_score"`
 	Tags        []string  `json:"tags"`
 	Findings    []Finding `json:"findings,omitempty"`
 }
@@ -93,6 +96,7 @@ type Options struct {
 	Limit         int
 	MaxLine       int
 	MaxEvents     int
+	MaxRecords    int
 	IncludeEvents bool
 	IncludeRaw    bool
 	Strict        bool
@@ -109,6 +113,7 @@ type Options struct {
 var messageRE = regexp.MustCompile(`(?:^|\s)msg=audit\(([0-9]+)(?:\.([0-9]+))?:([0-9]+)\)`)
 var typeRE = regexp.MustCompile(`(?:^|\s)type=([^\s]+)`)
 var nodeRE = regexp.MustCompile(`(?:^|\s)node=([^\s]+)`)
+var avcRE = regexp.MustCompile(`\bavc:\s+denied\s+\{`)
 var hexRE = regexp.MustCompile(`^[0-9a-fA-F]+$`)
 var auditRules = []Rule{
 	{
@@ -179,7 +184,7 @@ var auditRules = []Rule{
 		Field:    "cmd",
 		Operator: "exists",
 		Value:    "",
-		Message:  "Privileged user command observed ()",
+		Message:  "Privileged user command observed",
 	},
 	{
 		ID:       "AF-0008",
@@ -324,7 +329,7 @@ var auditRules = []Rule{
 	{
 		ID:       "AF-0022",
 		Category: "syscall",
-		Severity: "high",
+		Severity: "low",
 		Type:     "SYSCALL",
 		Field:    "success",
 		Operator: "equals",
@@ -334,12 +339,12 @@ var auditRules = []Rule{
 	{
 		ID:       "AF-0023",
 		Category: "execution",
-		Severity: "medium",
+		Severity: "info",
 		Type:     "EXECVE",
 		Field:    "a0",
 		Operator: "exists",
 		Value:    "",
-		Message:  "Process execution observed ()",
+		Message:  "Process execution observed",
 	},
 	{
 		ID:       "AF-0024",
@@ -349,7 +354,7 @@ var auditRules = []Rule{
 		Field:    "saddr",
 		Operator: "exists",
 		Value:    "",
-		Message:  "Socket address observed ()",
+		Message:  "Socket address observed",
 	},
 	{
 		ID:       "AF-0025",
@@ -359,7 +364,7 @@ var auditRules = []Rule{
 		Field:    "table",
 		Operator: "exists",
 		Value:    "",
-		Message:  "Netfilter configuration changed ()",
+		Message:  "Netfilter configuration changed",
 	},
 	{
 		ID:       "AF-0026",
@@ -424,7 +429,7 @@ var auditRules = []Rule{
 	{
 		ID:       "AF-0032",
 		Category: "selinux",
-		Severity: "high",
+		Severity: "medium",
 		Type:     "MAC_POLICY_LOAD",
 		Field:    "res",
 		Operator: "equals",
@@ -464,12 +469,12 @@ var auditRules = []Rule{
 	{
 		ID:       "AF-0036",
 		Category: "anomaly",
-		Severity: "critical",
+		Severity: "high",
 		Type:     "ANOM_PROMISCUOUS",
 		Field:    "dev",
 		Operator: "exists",
 		Value:    "",
-		Message:  "Network interface promiscuous mode changed ()",
+		Message:  "Network interface promiscuous mode changed",
 	},
 	{
 		ID:       "AF-0037",
@@ -764,7 +769,7 @@ var auditRules = []Rule{
 	{
 		ID:       "AF-0066",
 		Category: "service",
-		Severity: "medium",
+		Severity: "info",
 		Type:     "SERVICE_STOP",
 		Field:    "unit",
 		Operator: "exists",
@@ -779,7 +784,7 @@ var auditRules = []Rule{
 		Field:    "sw",
 		Operator: "exists",
 		Value:    "",
-		Message:  "Software update observed ()",
+		Message:  "Software update observed",
 	},
 	{
 		ID:       "AF-0068",
@@ -789,7 +794,7 @@ var auditRules = []Rule{
 		Field:    "sw",
 		Operator: "exists",
 		Value:    "",
-		Message:  "Software installation observed ()",
+		Message:  "Software installation observed",
 	},
 	{
 		ID:       "AF-0069",
@@ -799,7 +804,7 @@ var auditRules = []Rule{
 		Field:    "sw",
 		Operator: "exists",
 		Value:    "",
-		Message:  "Software removal observed ()",
+		Message:  "Software removal observed",
 	},
 	{
 		ID:       "AF-0070",
@@ -809,7 +814,7 @@ var auditRules = []Rule{
 		Field:    "kernel",
 		Operator: "exists",
 		Value:    "",
-		Message:  "System boot recorded ()",
+		Message:  "System boot recorded",
 	},
 	{
 		ID:       "AF-0071",
@@ -819,7 +824,7 @@ var auditRules = []Rule{
 		Field:    "kernel",
 		Operator: "exists",
 		Value:    "",
-		Message:  "System shutdown recorded ()",
+		Message:  "System shutdown recorded",
 	},
 	{
 		ID:       "AF-0072",
@@ -829,7 +834,7 @@ var auditRules = []Rule{
 		Field:    "op",
 		Operator: "exists",
 		Value:    "",
-		Message:  "NTP adjustment recorded ()",
+		Message:  "NTP adjustment recorded",
 	},
 	{
 		ID:       "AF-0073",
@@ -859,7 +864,7 @@ var auditRules = []Rule{
 		Field:    "op",
 		Operator: "exists",
 		Value:    "",
-		Message:  "User-space system configuration changed ()",
+		Message:  "User-space system configuration changed",
 	},
 	{
 		ID:       "AF-0076",
@@ -919,7 +924,7 @@ var auditRules = []Rule{
 		Field:    "uuid",
 		Operator: "exists",
 		Value:    "",
-		Message:  "Virtual machine UUID recorded ()",
+		Message:  "Virtual machine UUID recorded",
 	},
 	{
 		ID:       "AF-0082",
@@ -939,7 +944,7 @@ var auditRules = []Rule{
 		Field:    "data",
 		Operator: "exists",
 		Value:    "",
-		Message:  "TTY audit data recorded ()",
+		Message:  "TTY audit data recorded",
 	},
 	{
 		ID:       "AF-0084",
@@ -964,7 +969,7 @@ var auditRules = []Rule{
 	{
 		ID:       "AF-0086",
 		Category: "filesystem",
-		Severity: "medium",
+		Severity: "info",
 		Type:     "PATH",
 		Field:    "nametype",
 		Operator: "equals",
@@ -979,7 +984,7 @@ var auditRules = []Rule{
 		Field:    "proctitle",
 		Operator: "exists",
 		Value:    "",
-		Message:  "Process title recorded ()",
+		Message:  "Process title recorded",
 	},
 	{
 		ID:       "AF-0088",
@@ -1004,7 +1009,7 @@ var auditRules = []Rule{
 	{
 		ID:       "AF-0090",
 		Category: "memory",
-		Severity: "medium",
+		Severity: "info",
 		Type:     "MMAP",
 		Field:    "fd",
 		Operator: "exists",
@@ -1029,7 +1034,7 @@ var auditRules = []Rule{
 		Field:    "ouid",
 		Operator: "exists",
 		Value:    "",
-		Message:  "IPC permission changed ()",
+		Message:  "IPC permission changed",
 	},
 	{
 		ID:       "AF-0093",
@@ -1039,7 +1044,7 @@ var auditRules = []Rule{
 		Field:    "feature",
 		Operator: "exists",
 		Value:    "",
-		Message:  "Kernel feature state changed ()",
+		Message:  "Kernel feature state changed",
 	},
 	{
 		ID:       "AF-0094",
@@ -4193,7 +4198,8 @@ var auditRules = []Rule{
 	},
 }
 
-func parseFields(s string) map[string]string {
+func parseFields(s string) map[string]string { return parseFieldsDepth(s, true) }
+func parseFieldsDepth(s string, nested bool) map[string]string {
 	out := make(map[string]string)
 	for i := 0; i < len(s); {
 		for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
@@ -4215,6 +4221,7 @@ func parseFields(s string) map[string]string {
 			continue
 		}
 		var value string
+		quoted := i < len(s) && (s[i] == '"' || s[i] == '\'')
 		if i < len(s) && (s[i] == '"' || s[i] == '\'') {
 			quote := s[i]
 			i++
@@ -4245,6 +4252,21 @@ func parseFields(s string) map[string]string {
 			}
 			value = s[start:i]
 		}
+		if nested && key == "msg" && !strings.HasPrefix(value, "audit(") {
+			for k, v := range parseFieldsDepth(value, false) {
+				if k != "msg" {
+					if _, exists := out[k]; !exists {
+						out[k] = v
+					}
+				}
+			}
+		}
+		if key == "msg" && strings.HasPrefix(out[key], "audit(") {
+			continue
+		}
+		if !quoted && (key == "name" || key == "path" || key == "cwd" || key == "exe" || key == "comm" || key == "acct" || key == "cmd") {
+			value = decodeHex(value)
+		}
 		out[key] = value
 	}
 	return out
@@ -4259,7 +4281,7 @@ func parseRecord(line, source string, number int, raw bool) (Record, error) {
 		return r, errors.New("missing audit type")
 	}
 	r.Type = m[1]
-	if r.Type == "AVC" && strings.Contains(strings.ToLower(line), "denied") {
+	if (r.Type == "AVC" || r.Type == "USER_AVC") && avcRE.MatchString(line) {
 		r.Fields["avc"] = "denied"
 	}
 	n := nodeRE.FindStringSubmatch(line)
@@ -4299,26 +4321,22 @@ func unique(items []string) []string {
 	return out
 }
 func decodeHex(v string) string {
-	if len(v)%2 != 0 || !hexRE.MatchString(v) {
+	if len(v) == 0 || len(v)%2 != 0 || !hexRE.MatchString(v) {
 		return v
 	}
-	b := make([]byte, len(v)/2)
-	for i := 0; i < len(b); i++ {
-		n, e := strconv.ParseUint(v[2*i:2*i+2], 16, 8)
-		if e != nil {
-			return v
-		}
-		b[i] = byte(n)
+	b, err := hex.DecodeString(v)
+	if err != nil || !utf8.Valid(b) {
+		return v
 	}
 	for _, c := range b {
-		if c < 32 && c != 9 {
+		if c < 32 || c == 127 {
 			return v
 		}
 	}
 	return string(b)
 }
 func eventKey(r Record) string {
-	return r.Node + "/" + r.Serial + "/" + strconv.FormatInt(r.Timestamp.Unix(), 10)
+	return r.Node + "/" + r.Serial + "/" + r.Timestamp.Format(time.RFC3339Nano)
 }
 func buildEvents(records []Record, limit int) []Event {
 	index := make(map[string]int)
@@ -4345,12 +4363,12 @@ func buildEvents(records []Record, limit int) []Event {
 		}
 		for _, key := range []string{"exe", "comm"} {
 			if v := f[key]; v != "" {
-				e.Executables = append(e.Executables, decodeHex(v))
+				e.Executables = append(e.Executables, v)
 			}
 		}
 		for _, key := range []string{"name", "path", "cwd"} {
 			if v := f[key]; v != "" {
-				e.Paths = append(e.Paths, decodeHex(v))
+				e.Paths = append(e.Paths, v)
 			}
 		}
 		for _, key := range []string{"uid", "auid", "acct"} {
@@ -4371,9 +4389,6 @@ func buildEvents(records []Record, limit int) []Event {
 	return events
 }
 func matchRule(r Record, rule Rule) bool {
-	if r.Type == "AVC" && rule.Field == "avc" {
-		return strings.Contains(strings.ToLower(r.Raw), "denied") || strings.Contains(strings.ToLower(r.Fields["msg"]), "denied")
-	}
 	if r.Type != rule.Type {
 		return false
 	}
@@ -4381,13 +4396,15 @@ func matchRule(r Record, rule Rule) bool {
 	if !ok {
 		return false
 	}
-	v = decodeHex(v)
 	switch rule.Operator {
 	case "exists":
 		return v != ""
 	case "equals":
 		return strings.EqualFold(v, rule.Value)
 	case "contains":
+		if rule.Category == "sensitive-path" && strings.HasPrefix(rule.Value, "/") {
+			return v == rule.Value || strings.HasPrefix(v, strings.TrimSuffix(rule.Value, "/")+"/")
+		}
 		return strings.Contains(strings.ToLower(v), strings.ToLower(rule.Value))
 	case "prefix":
 		return strings.HasPrefix(v, rule.Value)
@@ -4420,6 +4437,7 @@ func analyze(events []Event, category, severity string) []Finding {
 	for ei := range events {
 		e := &events[ei]
 		e.Severity = "info"
+		seen := make(map[string]bool)
 		tags := make([]string, 0)
 		for _, r := range e.Records {
 			for _, rule := range byType[r.Type] {
@@ -4433,6 +4451,11 @@ func analyze(events []Event, category, severity string) []Finding {
 					continue
 				}
 				f := Finding{Rule: rule.ID, Severity: rule.Severity, Category: rule.Category, Message: rule.Message, EventID: e.ID, Timestamp: e.Timestamp, Evidence: map[string]string{"type": r.Type, rule.Field: r.Fields[rule.Field], "source": r.Source, "line": strconv.Itoa(r.Line)}}
+				signature := hashFinding(f)
+				if seen[signature] {
+					continue
+				}
+				seen[signature] = true
 				findings = append(findings, f)
 				e.Findings = append(e.Findings, f)
 				tags = append(tags, rule.Category)
@@ -4442,6 +4465,7 @@ func analyze(events []Event, category, severity string) []Finding {
 			}
 		}
 		e.Tags = unique(tags)
+		e.RiskScore = map[string]int{"info": 0, "low": 15, "medium": 40, "high": 70, "critical": 95}[e.Severity]
 	}
 	return findings
 }
@@ -4523,7 +4547,7 @@ func resolveInputs(spec string) ([]string, error) {
 						return nil, err
 					}
 					for _, entry := range entries {
-						if !entry.IsDir() && (strings.Contains(entry.Name(), "audit.log") || strings.HasSuffix(entry.Name(), ".gz")) {
+						if !entry.IsDir() && (strings.Contains(entry.Name(), "audit.log")) {
 							candidate := filepath.Join(c, entry.Name())
 							if !seen[candidate] {
 								out = append(out, candidate)
@@ -4555,18 +4579,17 @@ func readRecords(inputs []string, opt Options) ([]Record, int, []string, error) 
 	if err != nil {
 		return nil, 0, nil, err
 	}
-	allowed := make(map[string]bool)
-	for _, t := range strings.Split(opt.Types, ",") {
-		t = strings.TrimSpace(t)
-		if t != "" {
-			allowed[strings.ToUpper(t)] = true
-		}
-	}
 	records := make([]Record, 0)
 	bad := 0
 	warnings := make([]string, 0)
 	for _, path := range inputs {
-		reader, err := openInput(path)
+		var reader io.ReadCloser
+		var err error
+		if opt.Journal {
+			reader, err = openJournal()
+		} else {
+			reader, err = openInput(path)
+		}
 		if err != nil {
 			if opt.Strict {
 				return nil, bad, warnings, err
@@ -4575,12 +4598,12 @@ func readRecords(inputs []string, opt Options) ([]Record, int, []string, error) 
 			continue
 		}
 		scanner := bufio.NewScanner(reader)
-		scanner.Buffer(make([]byte, 64*1024), opt.MaxLine)
+		scanner.Buffer(make([]byte, min(64*1024, opt.MaxLine)), opt.MaxLine)
 		line := 0
 		for scanner.Scan() {
 			line++
 			raw := scanner.Text()
-			r, e := parseRecord(raw, path, line, opt.IncludeRaw)
+			r, e := parseRecord(raw, path, line, opt.IncludeRaw || opt.Search != "")
 			if e != nil {
 				bad++
 				if opt.Strict {
@@ -4595,20 +4618,9 @@ func readRecords(inputs []string, opt Options) ([]Record, int, []string, error) 
 			if !until.IsZero() && r.Timestamp.After(until) {
 				continue
 			}
-			if len(allowed) > 0 && !allowed[strings.ToUpper(r.Type)] {
-				continue
-			}
-			if opt.Node != "" && !strings.EqualFold(r.Node, opt.Node) {
-				continue
-			}
-			if opt.Search != "" && !strings.Contains(strings.ToLower(raw), strings.ToLower(opt.Search)) {
-				continue
-			}
-			if opt.User != "" && r.Fields["uid"] != opt.User && r.Fields["auid"] != opt.User && r.Fields["acct"] != opt.User {
-				continue
-			}
-			if opt.Executable != "" && !strings.Contains(strings.ToLower(r.Fields["exe"]+" "+r.Fields["comm"]), strings.ToLower(opt.Executable)) {
-				continue
+			if opt.MaxRecords > 0 && len(records) >= opt.MaxRecords {
+				reader.Close()
+				return nil, bad, warnings, fmt.Errorf("record safety limit (%d) reached; narrow the time range or increase --max-records", opt.MaxRecords)
 			}
 			records = append(records, r)
 		}
@@ -4619,7 +4631,9 @@ func readRecords(inputs []string, opt Options) ([]Record, int, []string, error) 
 			}
 			warnings = append(warnings, fmt.Sprintf("%s: %v", path, err))
 		}
-		reader.Close()
+		if err := reader.Close(); err != nil {
+			return nil, bad, warnings, err
+		}
 	}
 	return records, bad, warnings, nil
 }
@@ -4689,9 +4703,15 @@ func sortedKeys(m map[string]int) []string {
 func writeText(w io.Writer, r Report, limit int, summary bool) error {
 	fmt.Fprintf(w, "AUDIT FORENSICS\nHost: %s\nGenerated: %s\nInputs: %s\nRecords: %d\nEvents: %d\nFindings: %d\nParse errors: %d\n", r.Host, r.Generated.Format(time.RFC3339), strings.Join(r.Inputs, ", "), r.Records, r.Events, len(r.Findings), r.ParseErrors)
 	fmt.Fprintln(w, "\nSeverity distribution:")
-	for _, k := range sortedKeys(r.SeverityCounts) {
-		fmt.Fprintf(w, "  %-12s %d\n", k, r.SeverityCounts[k])
+	for _, severity := range []string{"critical", "high", "medium", "low", "info"} {
+		count := r.SeverityCounts[severity]
+		width := 0
+		if len(r.Findings) > 0 {
+			width = count * 30 / len(r.Findings)
+		}
+		fmt.Fprintf(w, "  %-8s |%-30s| %d\n", severity, strings.Repeat("#", width), count)
 	}
+
 	fmt.Fprintln(w, "\nAudit record types:")
 	for _, k := range sortedKeys(r.TypeCounts) {
 		fmt.Fprintf(w, "  %-25s %d\n", k, r.TypeCounts[k])
@@ -4771,7 +4791,7 @@ type Baseline struct {
 }
 
 func hashFinding(f Finding) string {
-	h := sha256.Sum256([]byte(f.Rule + "|" + f.Category + "|" + f.Message + "|" + f.Evidence["type"]))
+	h := sha256.Sum256([]byte(f.Rule + "|" + f.Category + "|" + f.Message + "|" + f.Evidence["type"] + "|" + evidenceValue(f)))
 	return fmt.Sprintf("%x", h[:])
 }
 func baselineFrom(r Report) Baseline {
@@ -4824,9 +4844,79 @@ func compareBaseline(w io.Writer, r Report, path string) error {
 	fmt.Fprintf(w, "Findings with previously unseen signatures: %d\n", novel)
 	return nil
 }
-func collectJournal() ([]byte, error) {
-	cmd := exec.Command("journalctl", "--no-pager", "-o", "cat", "-t", "audit")
-	return cmd.Output()
+
+// Journal output is streamed through the same parser as regular files.
+type journalReader struct {
+	io.ReadCloser
+	cmd *exec.Cmd
+}
+
+func (r *journalReader) Close() error { r.ReadCloser.Close(); return r.cmd.Wait() }
+func openJournal() (io.ReadCloser, error) {
+	cmd := exec.Command("journalctl", "--no-pager", "-o", "cat", "_TRANSPORT=audit")
+	cmd.Stderr = os.Stderr
+	pipe, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	if err = cmd.Start(); err != nil {
+		pipe.Close()
+		return nil, err
+	}
+	return &journalReader{pipe, cmd}, nil
+}
+func evidenceValue(f Finding) string {
+	keys := make([]string, 0)
+	for k := range f.Evidence {
+		if k != "source" && k != "line" && k != "type" {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+	var b strings.Builder
+	for _, k := range keys {
+		fmt.Fprintf(&b, "%q=%q;", k, f.Evidence[k])
+	}
+	return b.String()
+}
+
+// Filters select complete events, not isolated records.
+func filterEvents(events []Event, opt Options) ([]Event, []Record) {
+	allowed := map[string]bool{}
+	for _, t := range strings.Split(opt.Types, ",") {
+		if t = strings.TrimSpace(t); t != "" {
+			allowed[strings.ToUpper(t)] = true
+		}
+	}
+	out := make([]Event, 0)
+	records := make([]Record, 0)
+	for _, e := range events {
+		typeOK, userOK, exeOK, searchOK := len(allowed) == 0, opt.User == "", opt.Executable == "", opt.Search == ""
+		if opt.Node != "" && !strings.EqualFold(e.Node, opt.Node) {
+			continue
+		}
+		for _, r := range e.Records {
+			typeOK = typeOK || allowed[r.Type]
+			f := r.Fields
+			userOK = userOK || f["uid"] == opt.User || f["auid"] == opt.User || f["acct"] == opt.User
+			exeOK = exeOK || strings.Contains(strings.ToLower(f["exe"]+" "+f["comm"]), strings.ToLower(opt.Executable))
+			searchOK = searchOK || strings.Contains(strings.ToLower(r.Raw), strings.ToLower(opt.Search))
+		}
+		if !typeOK || !userOK || !exeOK || !searchOK {
+			continue
+		}
+		if opt.MaxEvents > 0 && len(out) >= opt.MaxEvents {
+			break
+		}
+		if !opt.IncludeRaw {
+			for i := range e.Records {
+				e.Records[i].Raw = ""
+			}
+		}
+		out = append(out, e)
+		records = append(records, e.Records...)
+	}
+	return out, records
 }
 func options() Options {
 	var o Options
@@ -4844,6 +4934,7 @@ func options() Options {
 	flag.StringVar(&o.Node, "node", "", "Filter by audit node")
 	flag.IntVar(&o.Limit, "limit", 100, "Maximum findings shown in text output, 0 for all")
 	flag.IntVar(&o.MaxLine, "max-line", 4*1024*1024, "Maximum audit log line length")
+	flag.IntVar(&o.MaxRecords, "max-records", 250000, "Maximum retained records; 0 disables safety limit")
 	flag.IntVar(&o.MaxEvents, "max-events", 0, "Maximum correlated events, 0 for unlimited")
 	flag.BoolVar(&o.IncludeEvents, "events", false, "Include correlated events in JSON")
 	flag.BoolVar(&o.IncludeRaw, "raw", false, "Include original record text in events")
@@ -4886,39 +4977,39 @@ func run(opt Options) error {
 	var bad int
 	var warnings []string
 	var err error
+	if opt.MaxLine < 1 || opt.MaxRecords < 0 || opt.MaxEvents < 0 || opt.Limit < 0 {
+		return errors.New("invalid limits")
+	}
+	if opt.Severity != "" && rank(opt.Severity) == 0 {
+		return errors.New("invalid severity")
+	}
+	since, e := parseTime(opt.Since)
+	if e != nil {
+		return e
+	}
+	until, e := parseTime(opt.Until)
+	if e != nil {
+		return e
+	}
+	if !since.IsZero() && !until.IsZero() && since.After(until) {
+		return errors.New("since is after until")
+	}
 	if opt.Journal {
-		var data []byte
-		data, err = collectJournal()
-		if err != nil {
-			return fmt.Errorf("journal audit extraction failed: %w", err)
-		}
-		inputs = []string{"journalctl -t audit"}
-		scanner := bufio.NewScanner(strings.NewReader(string(data)))
-		scanner.Buffer(make([]byte, 64*1024), opt.MaxLine)
-		n := 0
-		for scanner.Scan() {
-			n++
-			r, e := parseRecord(scanner.Text(), inputs[0], n, opt.IncludeRaw)
-			if e != nil {
-				bad++
-				continue
-			}
-			records = append(records, r)
-		}
-		if err = scanner.Err(); err != nil {
-			return err
-		}
+		inputs = []string{"journalctl:_TRANSPORT=audit"}
 	} else {
 		inputs, err = resolveInputs(opt.Inputs)
 		if err != nil {
 			return err
 		}
-		records, bad, warnings, err = readRecords(inputs, opt)
-		if err != nil {
-			return err
-		}
 	}
-	events := buildEvents(records, opt.MaxEvents)
+	records, bad, warnings, err = readRecords(inputs, opt)
+	if err != nil {
+		return err
+	}
+	events, records := filterEvents(buildEvents(records, 0), opt)
+	if opt.MaxEvents > 0 && len(events) == opt.MaxEvents {
+		warnings = append(warnings, "event limit reached; report may be incomplete")
+	}
 	findings := analyze(events, opt.Category, opt.Severity)
 	sort.SliceStable(findings, func(i, j int) bool {
 		a, b := findings[i], findings[j]
