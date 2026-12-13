@@ -1,7 +1,6 @@
 # audit-forensics
 
-Read-only Linux audit log analysis using the Go standard library. Target: Go 1.27. Compatible source verified with Go 1.23.2.
-
+Read-only Linux audit log analysis using the Go standard library.
 ```sh
 go build -o audit-forensics main.go
 sudo ./audit-forensics --summary
